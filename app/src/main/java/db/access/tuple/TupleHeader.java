@@ -1,70 +1,70 @@
 package db.access.tuple;
 
-// IMPORTS you'll need: java.nio.ByteBuffer, db.exception.CorruptTupleException
-
 import db.exception.CorruptTupleException;
 
 import java.nio.ByteBuffer;
 
 import static java.util.Objects.requireNonNull;
 
-/*
- * TupleHeader = the fixed bytes at the START of every serialized row.
- * Simplified Postgres HeapTupleHeaderData (htup_details.h). Big-endian, like Page.
+/**
+ * Header stored at the start of every row on disk.
  *
- *   offset size  field
- *   0      4     xmin       xid that inserted this version      (Phase 4; 0 = invalid xid for now)
- *   4      4     xmax       xid that deleted/updated it         (Phase 4; 0 = not deleted)
- *   8      4     ctidPageNo ┐ ctid = where the NEWER version is (Phase 4 UPDATE chains;
- *   12     2     ctidSlot   ┘ points at itself / 0 for now)     slot: unsigned 16-bit
- *   14     2     infomask   flag bits, unsigned 16-bit (see below)
- *   16     2     natts      number of columns stored, unsigned 16-bit
- *   18     1     hoff       offset where column DATA starts, unsigned 8-bit
- *   19     ...   null bitmap — ONLY if HAS_NULLS is set: (natts + 7) / 8 bytes
- *   hoff   ...   column data (TupleSerializer's job)
+ * <p>The header takes 19 bytes and is followed by a null bitmap when the row contains NULLs, and
+ * then by the column values. Its fields sit at fixed offsets, so they can be read or changed in
+ * place without decoding the rest of the row.
  *
- *   FIXED_SIZE = 19. hoff = 19 without nulls, 19 + bitmap bytes with nulls.
- *   hoff fits in ONE byte only because natts ≤ Schema.MAX_COLUMNS: 19 + 1600/8 = 219 ≤ 255.
- *   (Postgres has the same t_hoff byte — that's one reason a column cap exists.)
- *
- * WHY FIXED OFFSETS MATTER: in Phase 4, DELETE doesn't rewrite the row — it writes xmax
- * straight into the page bytes at offset 4. VACUUM/visibility read xmin at offset 0
- * without decoding any column. Never move these fields.
- *
- * Postgres also has t_cid (command id, 4B) for "rows my own statement inserted".
- * Skip it now; if Phase 4 needs it, bump Page.LAYOUT_VERSION and add it.
+ * @param xmin id of the transaction that created this row version, or {@link #INVALID_XID}
+ * @param xmax id of the transaction that deleted or replaced it, or {@link #INVALID_XID}
+ * @param ctidPageNo page number of the newer version of this row
+ * @param ctidSlot slot of the newer version of this row
+ * @param infomask flag bits, such as {@link #HAS_NULLS}
+ * @param natts number of columns stored in the row
+ * @param hoff offset at which the column values start
  */
 public record TupleHeader(int xmin, int xmax, int ctidPageNo, int ctidSlot, int infomask, int natts, int hoff) {
-
-    // CONSTANTS — public static final int:
-    //   XMIN_OFFSET = 0, XMAX_OFFSET = 4, CTID_PAGE_OFFSET = 8, CTID_SLOT_OFFSET = 12,
-    //   INFOMASK_OFFSET = 14, NATTS_OFFSET = 16, HOFF_OFFSET = 18,
-    //   FIXED_SIZE = 19 (= the null bitmap's offset)
-    //   INVALID_XID = 0   (Postgres InvalidTransactionId is also 0)
-    //   infomask bits:
-    //     HAS_NULLS = 0x0001     → a null bitmap follows the fixed part
-    //     (Phase 4 hint bits go here later: XMIN_COMMITTED, XMIN_INVALID, XMAX_COMMITTED, ...
-    //      leave a comment, don't define them yet)
-
+    /** Byte offset of {@code xmin}. */
     public static final int XMIN_OFFSET = 0;
+
+    /** Byte offset of {@code xmax}. */
     public static final int XMAX_OFFSET = 4;
+
+    /** Byte offset of {@code ctidPageNo}. */
     public static final int CTID_PAGE_OFFSET = 8;
+
+    /** Byte offset of {@code ctidSlot}. */
     public static final int CTID_SLOT_OFFSET = 12;
+
+    /** Byte offset of {@code infomask}. */
     public static final int INFOMASK_OFFSET = 14;
+
+    /** Byte offset of {@code natts}. */
     public static final int NATTS_OFFSET = 16;
+
+    /** Byte offset of {@code hoff}. */
     public static final int HOFF_OFFSET = 18;
+
+    /** Size of the header without the null bitmap, which is also the offset of the bitmap. */
     public static final int FIXED_SIZE = 19;
+
+    /** Transaction id meaning "no transaction". */
     public static final int INVALID_XID = 0;
+
+    /** Flag in {@code infomask} that is set when the row has a null bitmap. */
     public static final int HAS_NULLS = 0x0001;
 
-    // COMPACT CONSTRUCTOR — range checks only, IAE with the value in the message:
-    //   ctidPageNo ≥ 0
-    //   ctidSlot, infomask, natts in 0..0xFFFF   (they're written as 2 bytes — anything
-    //                                            bigger would be silently truncated)
-    //   hoff in 0..0xFF
-    //   xmin/xmax: any int is fine (xids will be treated as unsigned later).
-    //   No cross-field checks here (e.g. hoff vs natts) — see read().
-
+    /**
+     * Creates a header.
+     *
+     * @param xmin id of the transaction that created this row version, or {@link #INVALID_XID}
+     * @param xmax id of the transaction that deleted or replaced it, or {@link #INVALID_XID}
+     * @param ctidPageNo page number of the newer version of this row
+     * @param ctidSlot slot of the newer version of this row
+     * @param infomask flag bits, such as {@link #HAS_NULLS}
+     * @param natts number of columns stored in the row
+     * @param hoff offset at which the column values start
+     * @throws IllegalArgumentException if {@code ctidPageNo} is negative, {@code ctidSlot}, {@code
+     *     infomask} or {@code natts} is outside 0 to 65535, or {@code hoff} is outside 0 to 255
+     */
     public TupleHeader {
         if (ctidPageNo < 0) {
             throw new IllegalArgumentException("ctidPageNo must not be negative but was " + ctidPageNo);
@@ -77,35 +77,46 @@ public record TupleHeader(int xmin, int xmax, int ctidPageNo, int ctidSlot, int 
         }
     }
 
-    // METHOD — public boolean hasNulls()
-    //   (infomask & HAS_NULLS) != 0
-    //   this is the shift-and-mask pattern from line pointers, but just one bit.
-
+    /**
+     * Returns whether the row contains NULLs and therefore has a null bitmap.
+     *
+     * @return {@code true} if {@link #HAS_NULLS} is set
+     */
     public boolean hasNulls() {
         return (infomask & HAS_NULLS) != 0;
     }
 
-    // STATIC — public static int bitmapSize(int natts)
-    //   (natts + 7) / 8 = ceil(natts / 8) with integer math. 1..8 cols → 1 byte, 9 → 2.
-
+    /**
+     * Returns the size of the null bitmap for a number of columns.
+     *
+     * <p>The bitmap has one bit per column, rounded up to whole bytes.
+     *
+     * @param natts number of columns
+     * @return the bitmap size, in bytes
+     */
     public static int bitmapSize(int natts) {
         return (natts + 7) / 8;
     }
 
-    // STATIC — public static int expectedHoff(int natts, boolean hasNulls)
-    //   FIXED_SIZE + (hasNulls ? bitmapSize(natts) : 0)
-    //   one formula, used by BOTH the writer (to compute hoff) and read() (to check it).
-
+    /**
+     * Returns the offset at which column values start.
+     *
+     * @param natts number of columns
+     * @param hasNulls whether the row has a null bitmap
+     * @return {@link #FIXED_SIZE} plus the bitmap size, if there is a bitmap
+     */
     public static int expectedHoff(int natts, boolean hasNulls) {
         return FIXED_SIZE + (hasNulls ? bitmapSize(natts) : 0);
     }
 
-    // METHOD — public void writeTo(ByteBuffer buffer)
-    //   absolute puts at the offsets above (putInt / putShort((short) x) / put((byte) x)).
-    //   writes ONLY the 19 fixed bytes; the serializer writes the bitmap and data.
-    //   caller guarantees buffer.capacity() ≥ hoff (private-ish contract, no check needed,
-    //   but keep the method public — HeapFile will patch xmax with it in Phase 4).
-
+    /**
+     * Writes the header fields at the start of a buffer.
+     *
+     * <p>Only the fixed part is written; the null bitmap and column values are left to the caller.
+     * The buffer's position does not change.
+     *
+     * @param buffer buffer of at least {@link #FIXED_SIZE} bytes
+     */
     public void writeTo(ByteBuffer buffer) {
         buffer.putInt(XMIN_OFFSET, xmin);
         buffer.putInt(XMAX_OFFSET, xmax);
@@ -116,19 +127,16 @@ public record TupleHeader(int xmin, int xmax, int ctidPageNo, int ctidSlot, int 
         buffer.put(HOFF_OFFSET, (byte) hoff);
     }
 
-    // STATIC — public static TupleHeader read(byte[] data)
-    //   requireNonNull(data)
-    //   data.length < FIXED_SIZE → CorruptTupleException ("tuple of N bytes is shorter than header")
-    //   wrap in ByteBuffer, absolute gets; UNSIGNED reads like Page:
-    //     2 bytes: getShort(off) & 0xFFFF     1 byte: get(off) & 0xFF
-    //   cross-field checks → CorruptTupleException (these bytes came from disk = corruption, not caller error):
-    //     natts == 0
-    //     hoff != expectedHoff(natts, HAS_NULLS bit)
-    //     data.length < hoff   (bitmap cut off)
-    //   then return new TupleHeader(...)
-    //   why read() validates but the constructor doesn't: the constructor sees values from
-    //   our own code (bug → IAE), read() sees bytes from disk (corruption → StorageException family).
-
+    /**
+     * Reads the header at the start of a stored row and checks that it is consistent.
+     *
+     * @param data bytes of a stored row
+     * @return the header
+     * @throws NullPointerException if data is null
+     * @throws CorruptTupleException if {@code data} is shorter than the header or its null bitmap,
+     *     {@code natts} is 0, {@code ctidPageNo} is negative, or {@code hoff} does not match {@code
+     *     natts} and the null flag
+     */
     public static TupleHeader read(byte[] data) {
         requireNonNull(data, "data must not be null");
         if (data.length < FIXED_SIZE) {

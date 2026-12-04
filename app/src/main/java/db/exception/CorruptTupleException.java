@@ -1,15 +1,18 @@
 package db.exception;
 
-/*
- * Bytes of a serialized row don't match the expected layout: truncated, bad header,
- * NULL in a NOT NULL column, invalid boolean byte, trailing bytes...
- * Same family as CorruptPageException — both mean "what's on disk is wrong".
+/**
+ * Thrown when the bytes of a stored row cannot be decoded.
  *
- * TODO — copy CorruptPageException: extends StorageException, one constructor (String message).
- * (When it's done, delete this comment.)
+ * <p>This happens when a row is truncated, its header is inconsistent, it does not match the table
+ * schema, or it contains a value that could never have been written, such as NULL in a NOT NULL
+ * column.
  */
-
 public class CorruptTupleException extends StorageException {
+    /**
+     * Creates an exception with a message.
+     *
+     * @param message description of what is wrong with the row
+     */
     public CorruptTupleException(String message) {
         super(message);
     }
