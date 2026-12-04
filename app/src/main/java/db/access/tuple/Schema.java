@@ -3,8 +3,11 @@ package db.access.tuple;
 // IMPORTS you'll need: java.util.List, java.util.Map, java.util.HashMap,
 //   static java.util.Objects.requireNonNull
 
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+
+import static java.util.Objects.requireNonNull;
 
 /*
  * Schema = the table's columns IN ORDER + a fast name -> position lookup.
@@ -15,17 +18,38 @@ import java.util.Map;
 public final class Schema {
 
     // CONSTANT — MAX_COLUMNS = 1600, public static final
+    public static final int MAX_COLUMNS = 1600;
     //   why: tuple header stores natts in 2 bytes (max 65535); Postgres caps at 1600, so do we.
     //   public so tests/analyzer can refer to it instead of repeating the number.
 
-    private List<Column> columnList;
-    private Map<String, Integer> mapToIndex;
+    private final List<Column> columns;
+    private final Map<String, Integer> nameToIndex;
     // FIELDS — fix the two above:
     //   - make both `final` (set once in the constructor, never reassigned → immutable)
     //   - give the map a name, e.g. nameToIndex
     //   - "columnList" → "columns" reads nicer (columns() accessor below returns it), your call
 
     // CONSTRUCTOR — public Schema(List<Column> columns)
+
+    public Schema(List<Column> columns) {
+        requireNonNull(columns, "columns must not be null");
+        if (columns.isEmpty()) {
+            throw new IllegalArgumentException("columns must not be empty");
+        }
+        if (columns.size() > MAX_COLUMNS) {
+            throw new IllegalArgumentException("columns " + columns.size() + " exceeds max columns " + MAX_COLUMNS);
+        }
+        Map<String, Integer> index = new HashMap<>();
+        for (int i = 0; i < columns.size(); i++) {
+            Column column = columns.get(i);
+            requireNonNull(column, "column at index " + i + " must not be null");
+            if (index.put(column.name(), i) != null) {
+                throw new IllegalArgumentException("duplicate column name: " + column.name());
+            }
+        }
+        this.columns = List.copyOf(columns);
+        this.nameToIndex = Map.copyOf(index);
+    }
     //
     //   STEP 1 — requireNonNull on the list itself (NPE, with a message)
     //
@@ -53,11 +77,24 @@ public final class Schema {
     // METHOD — public int columnCount()
     //   size of the list. serializer uses it for the loop and for natts in the header.
 
+    public int columnCount() {
+        return columns.size();
+    }
+
     // METHOD — public Column column(int index)
     //   list.get(index). bad index → List.get already throws IndexOutOfBoundsException, nothing to add.
-
+    public Column column(int index) {
+        if (index < 0 || index >= columnCount()) {
+            throw new IndexOutOfBoundsException("index " + index + " is out of bounds for column count " + columnCount());
+        }
+        return columns.get(index);
+    }
     // METHOD — public List<Column> columns()
     //   return the list directly — safe because it's the immutable copy from step 5.
+
+    public List<Column> columns() {
+        return this.columns;
+    }
 
     // METHOD — public int indexOf(String name)
     //   requireNonNull(name)
@@ -67,11 +104,37 @@ public final class Schema {
     //   careful: map.get returns Integer (null when missing) — check null BEFORE unboxing to int.
     //   case-sensitive on purpose: the parser lowercases unquoted names before they get here.
 
+    public int indexOf(String name) {
+        requireNonNull(name, "name must not be null");
+        Integer index = nameToIndex.get(name);
+        if (index == null) {
+            throw new IllegalArgumentException("no column named " + name);
+        }
+        return index;
+    }
     // METHOD — equals(Object o) / hashCode()   (@Override both)
     //   equal = same class AND columns.equals(other.columns). hashCode = columns.hashCode().
     //   why only the list: the map is derived from it — same list ⇒ same map automatically.
     //   why we need them: catalog round-trip tests compare "schema written" vs "schema read back".
 
+    @Override
+    public boolean equals(Object o) {
+        if (this == o) return true;
+        if (o == null || getClass() != o.getClass()) return false;
+        Schema schema = (Schema) o;
+        return this.columns.equals(schema.columns);
+    }
+
+    @Override
+    public int hashCode() {
+        return columns.hashCode();
+    }
+
     // METHOD — toString()
     //   e.g. "Schema" + columns → readable in test failures. Not checked by tests.
+
+    @Override
+    public String toString() {
+        return "Schema{" + "columns=" + columns + ", nameToIndex=" + nameToIndex + '}';
+    }
 }
